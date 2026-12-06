@@ -33,6 +33,7 @@ class VerificationAgent:
     photo_embedder: object | None = None
     embedding_index: object | None = None
     duplicate_min_cosine: float = 1.0
+    ring_graph: object | None = None  # claimsight.fraud_ring.RingGraph
 
     def run(self, claim: ClaimInput) -> list[VerificationSignal]:
         checks: list[tuple[str, Callable[[ClaimInput], VerificationSignal | None]]] = [
@@ -40,6 +41,7 @@ class VerificationAgent:
             ("weather_corroboration", self.check_weather),
             ("exif_consistency", self.check_exif),
             ("duplicate_photos", self.check_duplicates),
+            ("fraud_ring", self.check_ring),
         ]
         signals = []
         for name, check in checks:
@@ -52,6 +54,44 @@ class VerificationAgent:
             if signal is not None:
                 signals.append(signal)
         return signals
+
+    def check_ring(self, claim: ClaimInput) -> VerificationSignal | None:
+        """Score the claim against earlier claims in the ring graph, then add it."""
+        if self.ring_graph is None or claim.parties is None:
+            return None
+        from claimsight.fraud_ring import ClaimNode
+
+        node = ClaimNode.from_claim(claim)
+        a = self.ring_graph.assess(node)
+        self.ring_graph.add(node)
+        strong = [lk for lk in a.links if lk["weight"] >= self.ring_graph.edge_min]
+        evidence = {
+            "score": a.score,
+            "threshold": self.ring_graph.min_score,
+            "cluster": a.cluster[:25],
+            "cluster_size": len(a.cluster),
+            "claimants": a.claimants,
+            "links": strong[:8],
+        }
+        if not a.flagged:
+            detail = (
+                f"Linked to {len(strong)} earlier claim(s), score {a.score:.0f} "
+                f"(flags at {self.ring_graph.min_score:.0f} with 3+ claimants)."
+                if strong
+                else "No strong links to earlier claims."
+            )
+            return VerificationSignal(
+                check="fraud_ring", status=PASS, detail=detail, evidence=evidence
+            )
+        kinds = sorted({k for lk in strong for k in lk["shared"]})
+        return VerificationSignal(
+            check="fraud_ring",
+            status=FLAG,
+            detail=f"Linked to {len(strong)} earlier claim(s) through shared "
+            f"{', '.join(k.replace('_', ' ') for k in kinds)}; cluster of {len(a.cluster)} "
+            f"claims by {a.claimants} claimants (score {a.score:.0f}).",
+            evidence=evidence,
+        )
 
     def check_vin(self, claim: ClaimInput) -> VerificationSignal | None:
         if not claim.vin:

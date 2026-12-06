@@ -17,19 +17,27 @@ from __future__ import annotations
 import asyncio
 import hmac
 from contextlib import asynccontextmanager
+from urllib.parse import quote
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Response
 
+from claimsight.calibration import escalation_cutoff
 from claimsight.checkpoint import make_checkpointer
 from claimsight.deps import Deps, build_deps
 from claimsight.graph import build_graph
+from claimsight.review import ReviewStore, make_review_store
 from claimsight.schemas import ClaimInput
-from claimsight.service import ClaimService, ClaimStatus, ReviewInput
+from claimsight.service import ClaimService, ClaimStatus, ReviewInput, ReviewRefused
 
 __all__ = ["ClaimStatus", "ReviewInput", "create_app"]
 
 
-def create_app(deps: Deps | None = None, checkpointer=None, queue_pool=None) -> FastAPI:
+def create_app(
+    deps: Deps | None = None,
+    checkpointer=None,
+    queue_pool=None,
+    review_store: ReviewStore | None = None,
+) -> FastAPI:
     deps = deps or build_deps()
     s = deps.settings
     queued = s.queue == "redis"
@@ -39,7 +47,14 @@ def create_app(deps: Deps | None = None, checkpointer=None, queue_pool=None) -> 
             "worker are separate processes and must share the graph's state."
         )
     checkpointer = checkpointer or make_checkpointer(s)
-    service = ClaimService(build_graph(deps, checkpointer=checkpointer, hitl=True), s.mode)
+    store = review_store if review_store is not None else make_review_store(s)
+    service = ClaimService(
+        build_graph(deps, checkpointer=checkpointer, hitl=True),
+        s.mode,
+        store=store,
+        cutoff=escalation_cutoff(s)[0],
+        score=s.escalation_score,
+    )
     pool = {"redis": queue_pool}
 
     @asynccontextmanager
@@ -65,6 +80,19 @@ def create_app(deps: Deps | None = None, checkpointer=None, queue_pool=None) -> 
         from claimsight.api.demo import router as demo_router
 
         app.include_router(demo_router(s.golden_dir))
+    from claimsight.api.review import router as review_router
+
+    app.include_router(review_router(store, s, guarded, deps.ring_graph))
+    from claimsight.api.followup import router as followup_router
+
+    followups = followup_router(service, s.followup_secret, guarded, s.upload_dir)
+    app.include_router(followups)
+    if not s.demo:  # the demo owns `/`; otherwise it opens the review queue
+        from fastapi.responses import RedirectResponse
+
+        @app.get("/", include_in_schema=False)
+        async def root() -> RedirectResponse:
+            return RedirectResponse("/review")
 
     @app.get("/healthz")
     async def healthz() -> dict:
@@ -84,7 +112,7 @@ def create_app(deps: Deps | None = None, checkpointer=None, queue_pool=None) -> 
                 raise HTTPException(503, "The demo is full; it empties when the Space restarts.")
             filed["claims"] += 1
         if not queued:
-            return await asyncio.to_thread(service.run, claim)
+            return with_link(await asyncio.to_thread(service.run, claim))
         from claimsight.queue import enqueue
 
         if not await enqueue(pool["redis"], claim):
@@ -110,7 +138,17 @@ def create_app(deps: Deps | None = None, checkpointer=None, queue_pool=None) -> 
             graph_state = service.status(claim_id)
         if graph_state is None:
             raise HTTPException(404, f"Claim {claim_id} not found.")
-        return graph_state
+        return with_link(graph_state)
+
+    def with_link(st: ClaimStatus) -> ClaimStatus:
+        """The claimant's link, for the insurer's systems to send by SMS or email."""
+        if st.status == "awaiting_claimant" and st.followup_request:
+            token = followups.token_for(st.claim_id)
+            st.followup_request = st.followup_request | {
+                "token": token,
+                "link": f"/followup/{quote(st.claim_id)}?token={token}",
+            }
+        return st
 
     @app.post("/claims/{claim_id}/review", response_model=ClaimStatus, dependencies=guarded)
     async def review(claim_id: str, body: ReviewInput) -> ClaimStatus:
@@ -119,7 +157,10 @@ def create_app(deps: Deps | None = None, checkpointer=None, queue_pool=None) -> 
             raise HTTPException(404, f"Claim {claim_id} not found.")
         if current.status != "awaiting_review":
             raise HTTPException(409, f"Claim {claim_id} is not waiting for review.")
-        return await asyncio.to_thread(service.resume, claim_id, body)
+        try:
+            return await asyncio.to_thread(service.resume, claim_id, body)
+        except ReviewRefused as e:
+            raise HTTPException(422, str(e)) from e
 
     return app
 

@@ -43,6 +43,7 @@ class Deps:
     coverage_reviewer: CassetteReviewer | RoutedReviewer | None = None
     photo_checker: CassettePhotoChecker | None = None
     screening: list = field(default_factory=list)
+    ring_graph: object | None = None  # claimsight.fraud_ring.RingGraph
 
     def model_versions(self) -> dict[str, str]:
         parts = {
@@ -109,7 +110,18 @@ def _shared(s: Settings, online: bool) -> dict:
         "screening": screening_clauses(load_chunks(golden)),
         "policies": JsonPolicyStore.from_file(golden / "policies.json"),
         "photo_index": InMemoryPhotoIndex.from_files(sorted(golden.glob("prior_photos*.jsonl"))),
+        "ring_graph": _ring_graph(s),
     }
+
+
+def _ring_graph(s: Settings):
+    if s.fraud_ring == "off":
+        return None
+    from claimsight.fraud_ring import RingGraph
+
+    # In memory: grows with every claim this process sees. Production: the same index
+    # over the claims database.
+    return RingGraph(min_score=s.ring_min_score)
 
 
 def _impact(s: Settings, offline: bool) -> ImpactClassifier:

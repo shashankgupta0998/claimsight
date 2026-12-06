@@ -107,6 +107,36 @@ class Settings(BaseSettings):
 
     min_detection_confidence: float = 0.5
     escalation_confidence: float = 0.6
+    # Calibrated escalation (evals/calibration.py, `make calibrate`): take the cutoff from a
+    # calibration report instead, the one certified for auto-decision error <= alpha at this
+    # detector-noise level. Overrides escalation_confidence when set.
+    escalation_calibration: Path | None = None
+    escalation_alpha: float = 0.05
+    escalation_noise: str = "moderate"
+    # Which confidence the cutoff applies to: the critic's rule score, or the learned
+    # probability that an auto-approval is right (agents/escalation_score.py). A calibration
+    # report holds cutoffs for both; they aren't interchangeable.
+    escalation_score: Literal["rules", "learned"] = "rules"
+    escalation_score_model: Path | None = None  # default: agents/escalation_score.json
+    # Blind audit (claimsight/review.py): this share of all claims goes to an adjuster
+    # whatever the system decided, without showing its proposal. Their labels are the
+    # unbiased sample recalibration needs. 0 = off (evals, the golden set).
+    audit_rate: float = Field(default=0.0, ge=0, le=1)
+    # Fraud-ring graph (claimsight/fraud_ring.py): links each claim to earlier ones through
+    # shared phones, accounts, plates and photos. Only claims with `parties` are checked.
+    # The score cutoff is tuned on a generated world for the online mode (evals/ring_eval.py).
+    fraud_ring: Literal["off", "on"] = "on"
+    ring_min_score: float = 15.0
+    # Claimant follow-up (agents/followup.py): a claim held back only by low confidence,
+    # with a gap the claimant can fill (VIN, original photos, impact side, clearer photos),
+    # asks the claimant before it goes to an adjuster. Only where someone can answer (the
+    # API); offline evals never ask. Rounds per claim before it goes to an adjuster anyway.
+    followup: Literal["off", "on"] = "on"
+    followup_max_rounds: int = Field(default=1, ge=0, le=3)
+    # Signs the claimant's link (/followup/{claim_id}?token=...). Unset: a random secret
+    # per process, so links stop working after a restart. Set it when running replicas.
+    followup_secret: str | None = None
+    upload_dir: Path = REPO_ROOT / "data" / "uploads"  # photos claimants send in answer
     auto_approve_limit_usd: float = 5000.0
     hail_radius_km: float = 25.0
     flood_min_precip_mm: float = 25.0

@@ -15,6 +15,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
+from claimsight.agents.escalation_score import ZONES, LogisticScorer, features
 from claimsight.agents.impact import ImpactClassifier, RuleImpactClassifier
 from claimsight.agents.photo_check import PhotoChecker, run_check
 from claimsight.schemas import (
@@ -28,11 +29,7 @@ from claimsight.schemas import (
     VerificationSignal,
 )
 
-PART_ZONES = {
-    **dict.fromkeys(("bumper_front", "hood", "headlamp", "grille", "fender"), "front"),
-    **dict.fromkeys(("bumper_rear", "trunk", "taillamp", "rear_windshield"), "rear"),
-    **dict.fromkeys(("door", "mirror", "quarter_panel"), "side"),
-}
+PART_ZONES = ZONES
 MIN_SEVERITY = 0.1  # a detected part always carries some weight
 
 
@@ -56,6 +53,10 @@ class CriticResult:
     confidence: float
     reasons: list[str]
     new_signals: list[VerificationSignal] = field(default_factory=list)
+    # The decision before the confidence cutoff (approve stays approve), and the learned
+    # score's features. Both go into adjuster feedback, so it can be recalibrated on.
+    proposed: Decision | None = None
+    features: dict[str, float] = field(default_factory=dict)
 
 
 @dataclass
@@ -66,6 +67,10 @@ class Critic:
     # The stated impact zone must carry at least this share of the zoned damage weight.
     min_zone_share: float = 0.25
     photo_checker: PhotoChecker | None = None
+    # Where escalation_confidence came from, quoted in the escalation reason.
+    cutoff_source: str = "hand-set"
+    # Learned confidence (agents/escalation_score.py) in place of the rule score.
+    scorer: LogisticScorer | None = None
 
     def consistency(self, claim: ClaimInput, statement: str, damage: list[DamageItem]):
         if claim.loss_type != LossType.COLLISION:
@@ -123,8 +128,19 @@ class Critic:
         if coverage.applies is None:
             confidence -= 0.2
         confidence = round(max(0.0, min(1.0, confidence)), 3)
+        feats = features(
+            claim.loss_type,
+            len(claim.photos),
+            damage,
+            all_signals,
+            estimate,
+            self.auto_approve_limit_usd,
+        )
+        if self.scorer is not None:
+            confidence = self.scorer.score(feats)
 
         reasons = [f"{s.check}: {s.detail}" for s in flags]
+        proposed = None  # set only when the cutoff turns an approval into an escalation
         if flags:
             decision = Decision.ESCALATE
         elif coverage.applies is False:
@@ -140,11 +156,20 @@ class Critic:
                 f"${self.auto_approve_limit_usd:,.0f} auto-approval limit."
             )
         elif confidence < self.escalation_confidence:
+            proposed = Decision.APPROVE
             decision = Decision.ESCALATE
-            reasons.append(f"Confidence {confidence:.2f} is below {self.escalation_confidence}.")
+            reasons.append(
+                f"Confidence {confidence:.2f} is below {self.escalation_confidence:.2f} "
+                f"({self.cutoff_source})."
+            )
         else:
             decision = Decision.APPROVE
             reasons.append(coverage.rationale)
         return CriticResult(
-            decision=decision, confidence=confidence, reasons=reasons, new_signals=new
+            decision=decision,
+            confidence=confidence,
+            reasons=reasons,
+            new_signals=new,
+            proposed=proposed or decision,
+            features=feats,
         )

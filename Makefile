@@ -1,4 +1,4 @@
-.PHONY: install test test-pg worker loadtest loadtest-matrix lint data eval gate baseline variants retrieval coverage record record-coverage routing injection trace-eval dashboards dashboards-build photo-check record-photo-check duplicates record-duplicates pages detector train-detector detector-hub ingest api demo space space-docker up down
+.PHONY: install test test-pg worker loadtest loadtest-matrix lint data eval gate baseline variants retrieval coverage record record-coverage routing injection calibrate train-escalation-score feedback-sim followup-sim rings trace-eval dashboards dashboards-build photo-check record-photo-check duplicates record-duplicates pages detector train-detector detector-hub ingest api demo review space space-docker up down
 
 install:
 	uv sync --group dev
@@ -29,6 +29,21 @@ data: variants
 
 retrieval:  # policy-QA ablation: keyword vs dense vs hybrid, with and without rerank
 	uv run python -m evals.retrieval_eval
+
+train-escalation-score:  # fit the critic's learned confidence on fresh noisy claims (replay)
+	uv run python -m evals.train_escalation_score
+
+rings:  # fraud-ring graph vs per-claim and naive linking, batch and online (pure Python, ~30 s)
+	uv run python -m evals.ring_eval
+
+followup-sim:  # claimant follow-up: adjuster work saved vs fraud let through, 4 policies (replay, ~20 s)
+	uv run python -m evals.followup_sim
+
+feedback-sim:  # review loop: deploy a cutoff, drift, detect it with blind audits, recalibrate (replay, ~3 min)
+	uv run python -m evals.feedback_sim
+
+calibrate:  # certify the critic's escalation cutoff (Learn-then-Test) on fresh noisy claims (replay)
+	uv run python -m evals.calibration
 
 coverage:  # LLM coverage review on the labelled exclusion statements (replay)
 	uv run python -m evals.coverage_eval
@@ -89,6 +104,9 @@ ingest:  # load the policy corpus into Postgres + pgvector
 
 api:
 	uv run uvicorn claimsight.api.main:app --reload
+
+review:  # the adjuster review queue at http://localhost:8000/review: replay, in memory, 20% blind audit
+	CLAIMSIGHT_MODE=replay CLAIMSIGHT_CHECKPOINTER=memory CLAIMSIGHT_QUEUE=off CLAIMSIGHT_AUDIT_RATE=$${CLAIMSIGHT_AUDIT_RATE:-0.2} uv run uvicorn claimsight.api.main:app --port $${PORT:-8000}
 
 demo:  # the Space's page at http://localhost:8000 (replay mode, in memory)
 	CLAIMSIGHT_DEMO=true uv run uvicorn claimsight.api.main:app --reload
