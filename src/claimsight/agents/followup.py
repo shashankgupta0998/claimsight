@@ -159,7 +159,7 @@ class FollowUpAgent:
         if not unclear:
             return []
         named = sorted({x for pid in unclear for x in parts[pid]})
-        what = f" of the {', '.join(named)}" if named else ""
+        what = f" ({', '.join(named)})" if named else ""
         return [
             FollowUpQuestion(
                 gap="clearer_photos",
@@ -168,7 +168,7 @@ class FollowUpAgent:
                 replaces=True,
                 ask=f"Our damage check couldn't see the damage clearly in photo"
                 f"{'s' if len(unclear) > 1 else ''} {', '.join(unclear)}. Please retake "
-                f"{'them' if len(unclear) > 1 else 'it'}{what} closer up, in daylight, "
+                f"{'them' if len(unclear) > 1 else 'it'} closer up{what}, in daylight, "
                 "with the damage filling most of the frame.",
             )
         ]

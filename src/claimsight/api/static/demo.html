@@ -72,6 +72,8 @@ pre { white-space: pre-wrap; word-break: break-word; font-size: 12px; background
   <h1>ClaimSight</h1>
   <p class="lede">Auto-insurance claims triage: damage from photos, coverage from the policy text,
   fraud checks, a cost estimate, and an adjuster for anything the system isn't sure of.
+  When evidence is missing, it asks the claimant first, and it links claims into fraud rings
+  (the last three samples).
   This demo runs in <b>replay mode</b>: every model output was recorded once, so nothing here
   calls a model, and filing a claim is free. <span id="how">Pick a sample, edit the statement
   if you like, and file it.</span> <a href="https://github.com/shashankgupta0998/claimsight">Source
@@ -107,6 +109,8 @@ const pct = (x) => Math.round(x * 100) + "%";
 const badge = (d) => el("span", { class: "badge " + d }, d);
 
 let samples = [], current = null;
+// Static mode: the saved answer for the steps taken so far, e.g. "CLM-0003-V-BLUR.decline".
+let path = null;
 // Static mode (the free Hugging Face Space, scripts/build_space.py): no server. Every
 // sample's API answer, and both adjuster choices, were computed by the real API at build
 // time and saved under data/. Replay is deterministic, so they're what the API returns.
@@ -163,7 +167,8 @@ async function fileClaim() {
   const claim = { ...current.claim, statement: $("#statement").value,
     claim_id: STATIC ? current.id : current.id + "-" + Math.random().toString(36).slice(2, 8) };
   $("#result").replaceChildren(el("p", { class: "empty" }, "Running " + claim.claim_id + "…"));
-  try { renderResult(STATIC ? await saved(current.id) : await api("/claims", claim)); }
+  path = current.id;
+  try { renderResult(STATIC ? await saved(path) : await api("/claims", claim)); }
   catch (e) { $("#result").replaceChildren(el("p", { class: "error" }, "Couldn't file the claim: " + e.message)); }
   finally { btn.disabled = false; }
 }
@@ -172,23 +177,47 @@ async function review(claimId, decision) {
   const note = $("#note")?.value || null;
   document.querySelectorAll("button.choice").forEach(b => b.disabled = true);
   try {
-    renderResult(STATIC ? await saved(`${claimId}.${decision}`)
+    path = `${path}.${decision}`;
+    renderResult(STATIC ? await saved(path)
       : await api(`/claims/${encodeURIComponent(claimId)}/review`, { decision, reviewer: "demo-adjuster", note }));
   }
   catch (e) { $("#result").append(el("p", { class: "error" }, "Couldn't record the review: " + e.message)); }
 }
 
+async function answerAsClaimant(claimId, choice) {
+  document.querySelectorAll("button.choice").forEach(b => b.disabled = true);
+  try {
+    path = `${path}.${choice}`;
+    renderResult(STATIC ? await saved(path)
+      : await api(`/demo/claims/${encodeURIComponent(claimId)}/followup`, { sample: current.id, choice }));
+  }
+  catch (e) { $("#result").append(el("p", { class: "error" }, "Couldn't send the answer: " + e.message)); }
+}
+
 function renderResult(st) {
   const box = $("#result"); box.replaceChildren();
   box.append(el("p", { class: "muted small" }, "Claim " + st.claim_id));
-  if (st.status === "awaiting_review") {
+  if (st.status === "awaiting_claimant") {
+    const fr = st.followup_request || {};
+    box.append(
+      el("p", {}, "Nothing is flagged, but evidence is missing, so before an adjuster sees it the system ",
+        el("b", {}, "asks the claimant"), ":"),
+      el("ul", {}, (fr.questions || []).map(q => el("li", {}, el("b", {}, q.gap.replace(/_/g, " ") + ": "), q.ask))),
+      el("p", { class: "muted small" }, "Their answer is merged into the claim and every check runs again. " +
+        "It never asks about something flagged: that would let a fraudster fix the story."),
+      el("h3", {}, "You're the claimant"),
+      el("div", { class: "row" },
+        el("button", { class: "choice", onclick: () => answerAsClaimant(st.claim_id, "answer") },
+          current.followup?.note || "Send what's asked"),
+        el("button", { class: "choice", onclick: () => answerAsClaimant(st.claim_id, "decline") }, "Don't answer")));
+  } else if (st.status === "awaiting_review") {
     const rr = st.review_request || {};
     box.append(
       el("p", {}, "The system proposes ", badge(rr.proposed_decision || "escalate"),
         ` at ${pct(rr.confidence ?? 0)} confidence, so it waits for an adjuster.`),
       el("ul", {}, (rr.reasons || []).map(r => el("li", {}, r))),
       el("h3", {}, "You're the adjuster"),
-      STATIC ? null : el("input", { type: "text", id: "note", placeholder: "Note (optional)", "aria-label": "Adjuster's note" }),
+      STATIC ? "" : el("input", { type: "text", id: "note", placeholder: "Note (optional)", "aria-label": "Adjuster's note" }),
       el("div", { class: "row" },
         el("button", { class: "choice", onclick: () => review(st.claim_id, "approve") }, "Approve"),
         el("button", { class: "choice", onclick: () => review(st.claim_id, "deny") }, "Deny")));
@@ -224,6 +253,14 @@ function renderPacket(box, p) {
     el("table", {}, el("tr", {}, el("th", {}, "part"), el("th", {}, "damage"), el("th", {}, "severity")),
       p.damage.map(d => el("tr", {}, el("td", {}, d.part), el("td", {}, d.damage_type), el("td", {}, pct(d.severity))))),
     el("p", {}, `Repair estimate ${money(p.estimate.low)} – ${money(p.estimate.high)}.`));
+  for (const f of p.followups || []) {
+    const a = f.answer;
+    const got = a.declined ? "no answer" : [a.vin && `VIN ${a.vin}`, a.text && `"${a.text}"`,
+      a.photos.length && `${a.photos.length} new photo(s)`].filter(Boolean).join("; ");
+    box.append(el("h3", {}, `Claimant follow-up, round ${f.round}`),
+      el("p", { class: "small" }, "Asked for ", f.questions.map(q => q.gap.replace(/_/g, " ")).join(", "),
+        "; got ", got || "nothing usable", "."));
+  }
 }
 
 (STATIC ? saved("samples") : api("/demo/samples")).then(s => { samples = s; renderSamples(); pick(samples[0]); })

@@ -30,7 +30,8 @@ def test_demo_serves_the_page_and_every_golden_claim(deps):
     assert "/demo/samples" in page.text
     samples = client.get("/demo/samples").json()
     ids = [s["id"] for s in samples]
-    assert len(ids) == 17 and "CLM-0001" in ids and "CLM-0003-V-FLIP" in ids
+    assert len(ids) == 20 and "CLM-0001" in ids and "CLM-0003-V-FLIP" in ids
+    assert ids[-3:] == ["CLM-0003-V-NOVIN", "CLM-0003-V-BLUR", "CLM-0001-V-RING"]
     flip = next(s for s in samples if s["id"] == "CLM-0003-V-FLIP")
     assert flip["title"] == "Same claim as CLM-0003, but the statement says the claimant caused it"
     assert flip["expected"] == "escalate"
@@ -41,11 +42,43 @@ def test_every_demo_sample_runs_to_a_decision_or_the_adjuster(deps):
     for s in client.get("/demo/samples").json():
         claim = {**s["claim"], "claim_id": s["id"] + "-demo"}
         body = client.post("/claims", json=claim).json()
-        assert body["status"] in ("decided", "awaiting_review"), s["id"]
+        assert body["status"] in ("decided", "awaiting_review", "awaiting_claimant"), s["id"]
+        if body["status"] == "awaiting_claimant":
+            answer = {"sample": s["id"], "choice": "answer"}
+            url = f"/demo/claims/{claim['claim_id']}/followup"
+            body = client.post(url, json=answer).json()
+            assert body["status"] == "decided" and body["packet"]["decision"] == "approve"
         if body["status"] == "awaiting_review":
             review = {"decision": "approve", "reviewer": "demo-adjuster"}
             done = client.post(f"/claims/{claim['claim_id']}/review", json=review).json()
             assert done["status"] == "decided"
+
+
+def test_the_newer_agents_show_in_their_samples(deps):
+    client = demo_client(deps)
+    samples = {s["id"]: s for s in client.get("/demo/samples").json()}
+    novin = client.post("/claims", json=samples["CLM-0003-V-NOVIN"]["claim"]).json()
+    assert [q["gap"] for q in novin["followup_request"]["questions"]] == ["vin"]
+    url = "/demo/claims/CLM-0003-V-NOVIN/followup"
+    assert client.post(url, json={"sample": "CLM-0001", "choice": "answer"}).status_code == 404
+    done = client.post(url, json={"sample": "CLM-0003-V-NOVIN", "choice": "decline"}).json()
+    assert done["status"] == "awaiting_review"
+    assert (
+        client.post(url, json={"sample": "CLM-0003-V-NOVIN", "choice": "answer"}).status_code == 409
+    )
+    ring = client.post("/claims", json=samples["CLM-0001-V-RING"]["claim"]).json()
+    assert ring["status"] == "awaiting_review"
+    sig = next(x for x in ring["evidence"]["signals"] if x["check"] == "fraud_ring")
+    assert sig["status"] == "flag" and sig["evidence"]["cluster"] == [
+        "CLM-0001-V-RING",
+        "DEMO-RING-A",
+        "DEMO-RING-B",
+    ]
+
+
+def test_the_demo_seeds_its_own_ring_graph(deps):
+    demo_client(deps)
+    assert "DEMO-RING-A" not in deps.ring_graph.nodes  # the shared deps are left alone
 
 
 def test_an_edited_statement_still_gets_a_decision(deps):
@@ -114,26 +147,40 @@ def test_static_space_is_the_demo_page_in_static_mode(static_space):
 
 
 def test_static_space_saved_every_answer_the_page_asks_for(static_space, deps):
-    """The page loads data/<id>.json on File claim and data/<id>.<decision>.json on review;
-    each must exist and match what the API returns now."""
+    """The page loads data/<id>.json on File claim, then data/<path>.<choice>.json for each
+    choice it offers (the claimant's answer, the adjuster's decision). Each must exist and
+    match what the API returns now."""
     data = static_space / "data"
     samples = json.loads((data / "samples.json").read_text())
-    assert len(samples) == 17
+    assert len(samples) == 20
     client = demo_client(deps)
     for s in samples:
         filed = json.loads((data / f"{s['id']}.json").read_text())
         claim = {**s["claim"], "claim_id": s["id"]}
         assert client.post("/claims", json=claim).json() == filed, s["id"]
-        reviews = sorted(p.name for p in data.glob(f"{s['id']}.*.json"))
-        if filed["status"] == "awaiting_review":
-            assert reviews == [f"{s['id']}.approve.json", f"{s['id']}.deny.json"]
-            for decision in ("approve", "deny"):
-                done = json.loads((data / f"{s['id']}.{decision}.json").read_text())
-                assert done["status"] == "decided"
-                assert done["packet"]["decision"] == decision
-                assert done["packet"]["decided_by"] == "demo-adjuster"
-        else:
-            assert reviews == [] and filed["status"] == "decided"
+        seen = {p.name for p in data.glob(f"{s['id']}.*.json")}
+        expected: set[str] = set()
+        todo = [(s["id"], filed)]
+        while todo:
+            path, body = todo.pop()
+            choices = {
+                "awaiting_claimant": ("answer", "decline"),
+                "awaiting_review": ("approve", "deny"),
+            }.get(body["status"], ())
+            if not choices:
+                assert body["status"] == "decided", path
+            for choice in choices:
+                name = f"{path}.{choice}"
+                expected.add(f"{name}.json")
+                nxt = json.loads((data / f"{name}.json").read_text())
+                if choice in ("approve", "deny"):
+                    assert nxt["packet"]["decision"] == choice
+                    assert nxt["packet"]["decided_by"] == "demo-adjuster"
+                todo.append((name, nxt))
+        assert seen == expected, s["id"]
+    blur = json.loads((data / "CLM-0003-V-BLUR.answer.json").read_text())
+    assert blur["packet"]["decision"] == "approve" and blur["packet"]["followups"]
+    assert (data / "CLM-0003-V-BLUR.decline.approve.json").exists()
 
 
 def test_static_space_build_is_deterministic(build_space, static_space, tmp_path):
