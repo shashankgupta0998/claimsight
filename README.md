@@ -7,6 +7,27 @@ system is unsure about pause for a human adjuster.
 
 > Research prototype on synthetic and public data. Not an insurance decision tool.
 
+## Highlights
+
+- **Policy RAG.** Dense retrieval with reranking raised clause hit@1 from 0.34 to 0.62
+  ([Policy retrieval](#policy-retrieval)).
+- **Coverage review.** An LLM coverage review caught 20/20 exclusions the rules missed.
+  Asking Haiku first cut its cost 77% with no loss of recall
+  ([Coverage review](#coverage-review)).
+- **Calibrated escalation.** Learn-then-Test sets the escalation cutoff with a guarantee:
+  auto-decisions are wrong at most 5% of the time. Blind adjuster audits catch drift and
+  recalibrate it ([Calibrated escalation](#calibrated-escalation),
+  [Review queue](#review-queue-and-learning-from-adjusters)).
+- **Fraud rings.** A fraud-ring graph found all 25 planted rings, with batch recall 0.95
+  vs 0.24 for per-claim checks ([Fraud-ring graph](#fraud-ring-graph)).
+- **Claimant follow-up.** In simulation, asking claimants for missing evidence cut
+  auto-approved fraud from 61 claims to 1 ([Claimant follow-up](#claimant-follow-up)).
+- **Prompt injection.** Successful attacks fell from 11.1% to 0% over 208 attempts
+  ([Prompt-injection red team](#prompt-injection-red-team)).
+- **Engineering.** Checkpointed human review, a Redis queue, about 270 claims/s per
+  process, and a CI gate on 20 eval metrics. The damage detector and a demo are on
+  Hugging Face.
+
 ## How it works
 
 ```
