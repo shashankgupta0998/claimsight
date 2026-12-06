@@ -46,6 +46,25 @@ class Photo(BaseModel):
     )
 
 
+class Parties(BaseModel):
+    """Who and what is involved in a claim, beyond the car: the links a fraud ring leaves.
+
+    Every field is an opaque identifier: in production these would be keyed hashes of the
+    real values (so the ring graph can match them without storing them), here synthetic.
+    All optional: claims without them skip the ring check.
+    """
+
+    claimant_id: str | None = None
+    phone: str | None = None
+    email: str | None = None
+    address: str | None = None
+    bank_account: str | None = None
+    plate: str | None = None  # the claimant's own plate
+    other_plate: str | None = None  # the other vehicle in a collision
+    repair_shop: str | None = None
+    tow_company: str | None = None
+
+
 class ClaimInput(BaseModel):
     claim_id: str
     policy_id: str
@@ -57,6 +76,7 @@ class ClaimInput(BaseModel):
     statement: str = ""
     voice_note_uri: str | None = None
     photos: list[Photo] = Field(default_factory=list)
+    parties: Parties | None = None
 
 
 class Citation(BaseModel):
@@ -120,6 +140,34 @@ class Decision(StrEnum):
     ESCALATE = "escalate"
 
 
+class FollowUpQuestion(BaseModel):
+    """One thing the claimant is asked for (agents/followup.py)."""
+
+    gap: str  # vin | original_photos | impact_side | clearer_photos | damage_photos | ...
+    ask: str  # what the claimant reads
+    expects: str  # vin | photos | text
+    photo_ids: list[str] = Field(default_factory=list)  # photos to retake, if any
+    replaces: bool = False  # the answer replaces the claim's value instead of adding to it
+
+
+class FollowUpAnswer(BaseModel):
+    """The claimant's reply. Only what was asked for is used; the rest is ignored."""
+
+    vin: str | None = None
+    photos: list[Photo] = Field(default_factory=list)  # same photo_id replaces a photo
+    text: str | None = None
+    declined: bool = False  # no answer (or the reply window closed): to an adjuster
+
+
+class FollowUpRound(BaseModel):
+    round: int
+    questions: list[FollowUpQuestion]
+    answer: FollowUpAnswer
+    used: list[str] = Field(default_factory=list)  # gaps the answer filled
+    ignored: list[str] = Field(default_factory=list)  # fields sent but not asked for
+    confidence_before: float | None = None
+
+
 class DecisionPacket(BaseModel):
     claim_id: str
     decision: Decision
@@ -131,6 +179,13 @@ class DecisionPacket(BaseModel):
     estimate: CostEstimate
     reasons: list[str]
     model_versions: dict[str, str] = Field(default_factory=dict)
+    # What the system decided before any adjuster (differs from `decision` after a review).
+    system_decision: Decision | None = None
+    # Picked for the blind audit sample (claimsight/review.py): reviewed whatever the
+    # system decided, so adjuster labels cover auto-decided claims too.
+    audit: bool = False
+    # Rounds of questions to the claimant before this decision (agents/followup.py).
+    followups: list[FollowUpRound] = Field(default_factory=list)
 
     @computed_field  # type: ignore[prop-decorator]
     @property

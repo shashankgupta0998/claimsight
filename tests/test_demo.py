@@ -17,7 +17,9 @@ def demo_client(deps, **update) -> TestClient:
 
 def test_demo_page_is_off_by_default(deps):
     client = TestClient(create_app(deps))
-    assert client.get("/").status_code == 404
+    # Without the demo, `/` opens the adjuster's review queue instead.
+    resp = client.get("/", follow_redirects=False)
+    assert resp.status_code == 307 and resp.headers["location"] == "/review"
     assert client.get("/demo/samples").status_code == 404
 
 

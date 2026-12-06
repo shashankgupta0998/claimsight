@@ -12,7 +12,9 @@ system is unsure about pause for a human adjuster.
 ```
 intake ─┬─ vision ── estimator ─┐
         ├─ coverage ────────────┼─ critic ─┬─ finalize
-        └─ verification ────────┘          └─ human_review ─ finalize
+        └─ verification ────────┘          ├─ human_review ─ finalize
+                                           └─ claimant_followup ─┬─ intake (answered)
+                                                                 └─ human_review (no answer)
 ```
 
 | Node | Does | Now | Target |
@@ -20,10 +22,11 @@ intake ─┬─ vision ── estimator ─┐
 | intake | Transcribes the voice note | Whisper wrapper | + PII redaction (GLiNER, Presidio) |
 | vision | Finds damage, maps it to parts | Replay detector; RT-DETRv2 fine-tuned on CC0 damage photos (scored from a cassette) | + OWLv2 parts in the live path, real claim photos |
 | coverage | Retrieves and cites policy clauses; optional LLM review of the statement against the exclusions, with checked quotes | Dense (bge-small) → cross-encoder rerank, in memory or on pgvector; optional ColQwen2 page lane | + real PDF ingest |
-| verification | Checks outside evidence | NHTSA vPIC, NOAA SPC, Open-Meteo, EXIF, photo hashes; optional DINOv2 reused-photo search | + pgvector index of earlier claims' photos |
+| verification | Checks outside evidence | NHTSA vPIC, NOAA SPC, Open-Meteo, EXIF, photo hashes; optional DINOv2 reused-photo search; fraud-ring graph over earlier claims | + pgvector index of earlier claims' photos, ring graph in Postgres |
 | estimator | Repair cost range | Parts table | LightGBM |
 | critic | Cross-checks agents, decides | Rules + statement/damage consistency; optional VLM photo check | + real claim photos |
-| human_review | Adjuster approval | LangGraph `interrupt`; state in Postgres (or memory) | + review queue UI |
+| claimant_followup | Asks the claimant for missing evidence, then reruns the claim | Rule-based gap finder; signed claimant link and page; photos read server-side | + SMS/email delivery, reply deadline timer |
+| human_review | Adjuster approval | LangGraph `interrupt`; state in Postgres (or memory); review queue page with blind audit sampling and feedback rows | + real adjuster labels |
 
 ## Quickstart
 
@@ -37,6 +40,12 @@ make coverage       # LLM coverage review on 35 labelled exclusion statements (r
 make routing        # coverage review cost vs quality: Sonnet vs Haiku first, cached or not
 make injection      # prompt-injection red team against the coverage review (replay)
 make detector       # damage detector mAP on held-out photos (replay)
+make train-escalation-score  # fit the critic's learned confidence (replay)
+make rings          # fraud-ring graph vs per-claim and naive linking (pure Python)
+make review         # adjuster review queue at :8000/review (20% blind audit)
+make followup-sim   # claimant follow-up: adjuster work saved vs fraud let through (replay)
+make feedback-sim   # review loop: drift, detect with audits, recalibrate (replay)
+make calibrate      # certify the escalation cutoff (Learn-then-Test, replay)
 make photo-check    # VLM statement/photo check on 188 labelled statements (replay)
 make duplicates     # reused-photo search: dHash vs DINOv2 on edited photos (replay)
 make ingest         # load the policy corpus into Postgres + pgvector
@@ -245,6 +254,129 @@ review falls back to the rules). `make record` re-records after
 changing clauses, queries, the peril queries, any model, the rewrite prompt or the page
 images; the rewrite part needs Anthropic credentials and costs a few cents, and the first
 run downloads ColQwen2 (about 4.5 GB; about 7 minutes to embed 15 pages on an M4).
+
+## Calibrated escalation
+
+The critic auto-approves a claim that passes every hard rule when its confidence is at
+least a cutoff. That cutoff was 0.6, picked by hand. `make calibrate`
+(`evals/calibration.py`) picks it with **Learn-then-Test** (Angelopoulos et al., 2021) so
+that, with probability ≥ 1 − δ over the calibration draw,
+
+> P(auto-decision is wrong | the claim was auto-decided) ≤ α
+
+"Wrong" includes approving a claim that should have gone to an adjuster. Escalating is
+never an error, only a cost (the escalation rate).
+
+**Why not calibrate on the golden set.** It scores 1.00, so there is nothing to calibrate
+against, and the 0.6 cutoff was tuned to its generator (low-evidence claims get detector
+confidences of 0.51–0.59). The script instead draws 2,000 fresh claims for calibration and
+2,000 for testing from the scenario generator with new seeds, labels from the scenario as
+always. It then adds detector noise at four levels: confidence jitter, missed
+detections, and confident false positives, the failure modes the real detector shows. It
+runs the graph once per claim with the cutoff at 0. The cutoff is the critic's last rule,
+so the decision at any cutoff follows from the proposed decision and the confidence. Then
+it tests cutoffs from 1.00 downward and keeps the loosest one whose binomial p-value for
+"risk > α" is ≤ δ (fixed-sequence testing, so no multiplicity correction is needed).
+Replay only, about 40 s.
+
+Test split, α = 0.05, δ = 0.1:
+
+| Detector noise | Cutoff | Test risk | Missed escalations | Escalation rate |
+|---|---|---|---|---|
+| none | hand 0.60 | 0.000 | 0.00 | 0.28 |
+| none | **0.56** | 0.043 | 0.11 | 0.25 |
+| mild | hand 0.60 | 0.024 | 0.06 | 0.28 |
+| mild | **0.58** | 0.039 | 0.10 | 0.26 |
+| moderate | hand 0.60 | **0.056** (over α) | 0.15 | 0.26 |
+| moderate | **0.65** | 0.036 | 0.09 | 0.30 |
+| heavy | hand 0.60 | **0.084** (over α) | 0.22 | 0.27 |
+| heavy | **0.84** | 0.028 | 0.03 | 0.75 |
+
+The full table (α = 0.02 / 0.05 / 0.10) is in `evals/reports/calibration.json`.
+
+What the numbers say:
+
+- **The guarantee holds.** Test risk is under α in all 12 calibrated rows, and so is the
+  calibration-set Clopper-Pearson bound.
+- **A fixed cutoff doesn't adapt to noise.** 0.6 is overcautious on clean evidence and
+  breaks the 5% target once the detector gets noisier. Calibration moves the cutoff both
+  ways: looser on clean evidence (0.56, fewer escalations), stricter on noisy evidence.
+- **Every error is the same kind.** All of them are claims that should have escalated but
+  were auto-approved, mostly low-evidence claims that jitter or a confident false
+  positive pushed over the cutoff, then major losses where missed parts kept the estimate
+  under the limit.
+- **The rule score was the bottleneck.** Under heavy noise, keeping 5% took escalating
+  75% of claims. The critic's score (mean detector confidence minus penalties) ranks
+  errors poorly once false positives come in at 0.5–0.85. See "Learned confidence" below.
+- **The guarantee is only as good as the noise assumption.** A cutoff calibrated at mild
+  noise runs at 0.089 risk on heavy-noise claims. Calibrate at the noise you expect, or
+  worse; the report's `shift` field shows each cutoff on noisier claims.
+
+**Using it.** The default is unchanged: the golden labels encode the hand-set rule, and
+the gate holds. To run with a certified cutoff:
+
+```bash
+make calibrate
+export CLAIMSIGHT_ESCALATION_CALIBRATION=evals/reports/calibration.json
+export CLAIMSIGHT_ESCALATION_ALPHA=0.05 CLAIMSIGHT_ESCALATION_NOISE=moderate
+```
+
+The escalation reason then names the guarantee ("Confidence 0.62 is below 0.65
+(calibrated: auto-decision error <= 0.05 at moderate detector noise, with probability
+0.9)"). If no cutoff could be certified, every claim the hard rules would approve
+escalates.
+
+### Learned confidence
+
+`agents/escalation_score.py` replaces the rule score with a logistic regression's
+probability that an auto-approval is right. Its inputs are features of the evidence the
+critic already has: the spread of detection confidences (min, median, max, the share in
+the 0.5–0.6 band), severity, how close the estimate is to the limit, the stated-zone
+share, and loss type. `make train-escalation-score` fits it in pure Python (Newton/IRLS,
+no numpy at scoring time) on 5,468 rule-approvable claims drawn at every noise level with
+seed 303. That seed is disjoint from calibration (101) and test (202). The weights are
+JSON (`agents/escalation_score.json`).
+
+`make calibrate` certifies a cutoff for each score separately and compares them on the
+same test claims (δ = 0.1):
+
+| Noise | α | Escalation rate, rule score | Escalation rate, learned score | Test risk (learned) |
+|---|---|---|---|---|
+| moderate | 0.02 | 0.57 | **0.43** | 0.010 |
+| moderate | 0.05 | 0.30 | 0.30 | 0.031 |
+| heavy | 0.02 | 0.89 | **0.68** | 0.011 |
+| heavy | 0.05 | 0.75 | **0.43** | 0.038 |
+| heavy | 0.10 | 0.28 | 0.27 | 0.076 |
+
+- **The gain is where the rule score failed.** Under heavy noise at α = 0.05, the same
+  certified error rate now costs 43% escalations instead of 75%, so 32 points fewer
+  claims go to an adjuster. On a second test draw (seed 404) the figures were 76% → 43%
+  at α = 0.05 and 90% → 65% at α = 0.02.
+- **No gain on clean evidence.** At none/mild noise both scores escalate about 25–29%,
+  close to the share of claims labelled `escalate`. There's little left to win there.
+- **Training AUC is 0.953 vs 0.923 for the rule score** on the same rows. The biggest
+  weights are on max and mean confidence, nearness to the limit, and the number of
+  damaged zones.
+- **The guarantee comes from calibration, not the model.** The score only has to rank
+  claims. Test risk stays under α in every calibrated row of both scores.
+- A finer cutoff grid (0.001) gained nothing and doubled the run time, so the grid stays
+  at 0.01.
+
+To run with it:
+
+```bash
+make train-escalation-score && make calibrate
+export CLAIMSIGHT_ESCALATION_CALIBRATION=evals/reports/calibration.json
+export CLAIMSIGHT_ESCALATION_SCORE=learned CLAIMSIGHT_ESCALATION_ALPHA=0.05 CLAIMSIGHT_ESCALATION_NOISE=heavy
+```
+
+`escalation_score=learned` without a calibration report refuses to start, because a
+hand-set 0.6 means nothing on the learned scale.
+
+Caveats: the guarantee assumes future claims are exchangeable with the calibration draw,
+and these claims are synthetic with simulated noise. With real claims, calibrate on
+adjuster-labelled outcomes instead; the code doesn't change. The noise levels are
+illustrative and not fitted to the real detector's error profile.
 
 ## Coverage review
 
@@ -571,6 +703,88 @@ embeddings to search; live mode reads `evals/golden/prior_photo_embeddings.jsonl
 exists, and in production this belongs in a pgvector table like the policy clauses. The
 golden claims carry hashes, not images, so the claims eval still runs on dHash.
 
+## Fraud-ring graph
+
+Every other check looks at one claim. An organised ring files claims that each pass
+those checks: the photos fit the story, the weather fits, the VIN decodes. What gives
+them away is what they share. `claimsight/fraud_ring.py` links each claim to earlier
+ones through the parties on it (`schemas.Parties`: phone, email, address, bank account,
+own and other plate, body shop, tow company), its VIN, and its photo hashes.
+
+A link's weight is the type's prior × log(1 + N / claims holding that entity). So a phone
+on two claims counts for a lot, and a body shop on two hundred counts for almost nothing.
+Four rules keep ordinary sharing out:
+
+- **Business links never count on their own.** A city's claims share a few shops and
+  tow trucks. A rare shop only adds weight to a link that's already personal.
+- **The same claimant** filing again isn't a ring.
+- **One household**: at a shared address, a joint account or a landline adds nothing
+  to the address link.
+- **One accident**: both drivers claim, each naming the other's plate. The same plates
+  on the same day within 3 km are counterparts. The same people in *different*
+  accidents is the staged-collision pattern.
+
+A claim's score is the sum of its strong links (pairs worth at least 2.5 on their own).
+It's flagged when the score passes the cutoff and its cluster holds 3 or more different
+claimants. In the pipeline it's a verification check, `fraud_ring`, so a flag escalates
+the claim. The adjuster sees the linked claims and what they share. Claims without
+parties skip the check, so the golden set and the gate are unchanged. Pure Python: an
+inverted index from entity to claims, and photo hashes banded by byte (two hashes within
+6 bits share at least 2 of their 8 bytes).
+
+**Data** (`evals/ring_synth.py`). Generated claims get parties, and rings are planted
+among claims labelled legitimate, so ring members pass every per-claim check. There are
+three ring styles:
+
+- **staged**: a small pool of people take turns as claimant and other driver, months
+  apart, with a friendly shop and tow company, and sometimes a shared phone or account;
+- **paper**: different names sharing a contact and a payout account, sometimes with a
+  reused, slightly edited photo;
+- **chain**: each claim shares exactly one thing with the next, and nothing else.
+
+The legitimate lookalikes are households (often with a joint account), repeat
+claimants, both drivers of one accident, and Zipf-popular shops and tow companies per
+city.
+
+**Results** (`make rings`, ~30 s). Two worlds of 4,000 claims with 25 rings each.
+Cutoffs are tuned on one (seed 11) and reported on the other (seed 22):
+
+| Mode | Method | Recall | Precision | False flags / 1k legit | Rings found | Staged / paper / chain recall |
+|---|---|---|---|---|---|---|
+| batch | per-claim (reused photo vs every earlier claim) | 0.24 | 1.00 | 0 | 8 / 25 | 0.00 / 0.60 / 0.24 |
+| batch | naive graph (every shared thing = 1) | 0.53 | 1.00 | 0 | 15 / 25 | 0.90 / 0.49 / 0.00 |
+| batch | **weighted graph** | **0.95** | **1.00** | **0** | **25 / 25** | 1.00 / 0.94 / 0.88 |
+| online | per-claim | 0.14 | 1.00 | 0 | 3 / 25 | 0.00 / 0.37 / 0.12 |
+| online | naive graph | 0.20 | 1.00 | 0 | 2 / 25 | 0.33 / 0.20 / 0.00 |
+| online | **weighted graph** | **0.51** | 0.94 | 1.2 | 17 / 25 | 0.52 / 0.49 / 0.53 |
+
+"Rings found" means at least half the members were flagged. Online, at least one member
+of all 25 rings was flagged.
+
+- **One claim at a time misses rings.** The best per-claim check, a reused-photo search
+  against every earlier claim, finds paper rings that reuse photos and nothing else.
+  It catches no staged collisions.
+- **Linking alone isn't enough; weighting is what works.** Counting every shared thing
+  ends up with a cutoff high enough to skip popular shops and households, and that
+  misses every chain ring. Rarity weights plus the four rules find chains (0.88) with no
+  false flags on households, repeat claimants or accident counterparts.
+- **Online catches about half, by design.** A ring's first claims have nothing to link
+  to yet. The pipeline flags the later members as they arrive (precision 0.94).
+  `GET /review/rings` sweeps every claim on file and finds the rest. On the review page
+  it lists each suspected ring with its members, and the ones waiting for review open
+  with a click.
+- **A second test world (seed 33)**: batch 0.90 recall at 1.00 precision (24/25 rings),
+  online 0.48 at 0.97. Same picture.
+
+Caveats: I wrote both the ring patterns and the detector, so these numbers say the rules
+work on the patterns they were designed for. They're an upper bound, not a field
+estimate. The chain style is the closest thing to an adversarial test. Rarity weights
+need a claims history: in a graph of a handful of claims every link is weak (log(1 +
+N/2) is small). The graph lives in process memory; production would keep the same index
+over the claims database. Party fields are opaque IDs here; in production they would be
+keyed hashes of the real values, so the graph matches people without storing their
+details.
+
 ## Human review that survives a restart
 
 An escalated claim pauses at `human_review` (LangGraph `interrupt`) until an adjuster
@@ -598,6 +812,159 @@ no Python objects with the run that paused the claim:
   decision;
 - the API: one app takes the claim, a second shows it awaiting review and records the
   decision, a third sees the decided packet and rejects a resubmission (409).
+
+## Review queue and learning from adjusters
+
+`make review` starts the API with a review page at `http://localhost:8000/review` (replay,
+in memory, 20% audit). `uv run python scripts/seed_review_queue.py --n 60 --noise heavy`
+files generated claims into it (add `--rings 4` to plant fraud rings among them). The page has a queue on the left (oldest first, with
+fraud flags, filterable by escalated or audit), the evidence in the middle (statement,
+photos with what the detector saw, damage kept, estimate, cited clauses, every check),
+and the decision on the right. For an escalated claim the adjuster sees the system's
+proposal and reasons and can give an override reason. Stats along the top show the
+audit error rate against the calibration's α.
+
+API (`api/review.py`): `GET /review/queue`, `GET /review/stats`, `GET /review/feedback`;
+`GET /claims/{id}` now carries the evidence for a claim waiting for review. The queue and
+the feedback are kept in memory, or in Postgres (`review_queue`, `review_feedback`) with
+`CLAIMSIGHT_CHECKPOINTER=postgres`, so the queue worker files into the same queue.
+
+**Every review becomes a calibration row** (`claimsight/review.py`). It records the
+critic's decision before the cutoff, its confidence, the learned score's features, and
+the adjuster's label. The page asks "Should a person have looked at this claim?", and a
+yes makes the label `escalate`, which is what the synthetic labels mean. So
+`evals/recalibrate.py` can rerun Learn-then-Test on real decisions and write a report the
+API reads (`CLAIMSIGHT_ESCALATION_NOISE=feedback`).
+
+**Why escalated claims can't do it alone.** The guarantee is about auto-decided claims,
+and adjusters only see the ones the system already doubted. Their labels say nothing
+about the claims above the cutoff, which is where the errors that matter are. So
+`CLAIMSIGHT_AUDIT_RATE` sends a fixed share of *all* claims to review whatever the system
+decided:
+
+- **Random with respect to the evidence**: picked by a hash of the claim id, so it's
+  also reproducible, and a lower rate picks a subset of a higher one.
+- **Blind**: the adjuster sees the evidence but not the proposal, reasons or confidence,
+  so the label doesn't anchor on them. The audit answer is required (422 without it).
+- **Recalibration uses audit rows only**: they're a uniform sample of all claims, which
+  is what the guarantee needs.
+
+The stats panel's verdict needs statistical evidence either way. "Holding" means the
+audit error's 90% upper bound is ≤ α; "broken" means its lower bound is > α. In between
+it says there are too few audits to tell, so a couple of unlucky reviews can't raise
+the alarm.
+
+**The loop, simulated** (`make feedback-sim`, replay, ~3 min). The cutoff is calibrated at
+mild detector noise (0.58, α = 0.05), then 10,000 claims arrive at heavy noise. They run
+through the real service, and a simulated adjuster answers every review from the
+scenario label. Each cutoff is then scored on 3,000 fresh heavy-noise claims:
+
+| Audit rate | Reviews (share of claims) | Audit rows | Monitor | Cutoff → test risk, escalations |
+|---|---|---|---|---|
+| (deployed) | | | | 0.58 → **0.094** (over α), 0.29 |
+| 2% | 29% | 223 | broken | none certified → 0.000, 0.92 |
+| 5% | 31% | 513 | broken | none certified → 0.000, 0.92 |
+| 10% | 35% | 1,003 | broken | learned 0.93 → 0.031, **0.49** |
+| 20% | 43% | 2,093 | broken | learned 0.92 → 0.034, 0.47 (rules 0.77 → 0.041, 0.58) |
+
+- **Drift is caught cheaply.** At a 2% audit rate, adding about 1.5 points to the review load,
+  the monitor proves the deployed cutoff broke its promise (audit error 9.2%, lower bound
+  above 5%).
+- **Fixing it takes more audits than spotting it.** Certifying a new cutoff took about
+  1,000 audit reviews with the learned score and about 2,000 with the rule score. Rule
+  confidences saturate at 1.0 under heavy noise, so errors sit at the very top of its
+  ranking.
+- **Until then it fails safe.** With too few audits, Learn-then-Test certifies nothing,
+  and every claim the hard rules would approve goes to an adjuster (risk 0, 92%
+  escalations). That's expensive, but it doesn't make silent errors.
+- **The simulated adjuster is the scenario label.** Real adjusters disagree with each
+  other. The loop doesn't assume they're right, only that audit claims are a random
+  sample; label noise would show up as a higher measured error rate.
+
+## Claimant follow-up
+
+A claim that would be approved except that its confidence is under the cutoff is often
+missing something the claimant can simply send. `agents/followup.py` names the gap as a
+specific question, and the graph pauses at `claimant_followup` (a LangGraph `interrupt`,
+like `human_review`). The answer is merged into the claim and the whole pipeline runs
+again on the fuller evidence. If the claimant doesn't answer, or the claim is still
+escalated after the last round (`CLAIMSIGHT_FOLLOWUP_MAX_ROUNDS`, default 1), it goes to
+an adjuster with the questions and answers on the review page.
+
+| Gap | Signal | Asked for |
+|---|---|---|
+| `vin` | `vin_decode` unknown: no VIN | The VIN, and where to find it |
+| `original_photos` | `exif_consistency` unknown: EXIF stripped | The originals from the camera roll |
+| `impact_side` | `statement_consistency` unknown: the statement names no side | One sentence on where the car was hit |
+| `clearer_photos` | A photo whose best detection is under 0.65 | A retake of that photo, naming the parts |
+| `damage_photos` | No damage detected | Close-ups plus one photo of the whole car |
+
+**The rules that matter**
+
+- **Ask about gaps, never contradictions.** A flag (a VIN for another car, photos taken
+  weeks before the loss, a story the damage contradicts) is fraud evidence. Asking the
+  claimant to explain it is asking them to fix their story. Flagged claims go straight
+  to an adjuster.
+- **Ask only when it can help.** It asks only when the confidence cutoff is the one reason
+  for escalating. When coverage is unclear or the estimate is over the limit, an answer
+  can't change the outcome, so nothing is asked.
+- **Some evidence is required before approving.** A missing VIN or missing EXIF is asked
+  for even when the claim clears the cutoff. Without this rule, hiding the evidence costs
+  only 0.05 of confidence: a backdated photo with its EXIF stripped can't be flagged as
+  backdated.
+- **Answers are checked like the claim.** The rerun puts a new VIN through the decoder and
+  new photos through the EXIF, duplicate and ring checks. An answer can only add what was
+  asked for, or replace the photos the agent asked to have retaken. Anything else is
+  recorded as ignored.
+
+**The claimant's side** (`api/followup.py`)
+- **Getting the link:** `GET /claims/{id}` carries a signed link,
+  `/followup/{id}?token=…`. The insurer's systems send it by SMS or email. The token is
+  an HMAC of the claim id under `CLAIMSIGHT_FOLLOWUP_SECRET`.
+- **What the page does:** it shows the questions and takes a VIN, a sentence and photos.
+- **Photos:** they are uploaded as files, and the server reads their EXIF and hash itself.
+  The answer names uploaded photo ids. It never contains `Photo` objects, so a claimant
+  can't supply a timestamp or detections.
+- **What the claimant sees:** the questions and a status message, never the reasons,
+  scores or checks.
+- **Closing an unanswered follow-up:** the insurer calls
+  `POST /claims/{id}/followup/expire` (API key), which sends the claim to an adjuster.
+  Nothing runs it on a timer yet.
+- **Offline evals:** `hitl=False` never asks, so the golden-set gate is unchanged.
+
+**Simulated** (`make followup-sim`, replay, ~20 s). The simulation uses 2,000 generated
+claims at mild detector noise and adds the gaps real claims have:
+- **Honest claimants** leave out the VIN (12%), have EXIF stripped (10% more than the
+  generator's 5%), or write collision statements that don't say where the car was hit
+  (15%). The generator's blurry-photo claims are included too. 85% of honest claimants
+  answer, from the complete version of their claim.
+- **Fraudsters who hide** are half the backdated-photo and wrong-VIN fraudsters. They strip
+  the EXIF or leave out the VIN. 40% send the real thing when asked; the rest never
+  answer.
+- **The naive policy** also asks about flags, and fraudsters answering it fix their
+  story.
+
+| Policy | To adjuster | Claimants asked | Asked, then auto-decided | Auto-decision errors | Fraud auto-approved |
+|---|---|---|---|---|---|
+| none (before) | 26.2% | 0% | | 4.41% (65) | 61 / 308 |
+| ask on escalated gaps only | **22.2%** | 6.1% | 66% | 4.18% | 61 / 308 |
+| **shipped**: also require VIN and EXIF before approving | 27.3% | 24.4% | 71% | **0.34%** (5) | **1 / 308** |
+| naive: also ask about flags | 13.8% | 18.7% | 67% | 13.51% | 229 / 308 |
+
+- **Hiding evidence is the biggest fraud leak, and the fix is asking for it.** Without
+  follow-up, 60 of the 61 frauds that got through had hidden their EXIF or VIN. Requiring
+  that evidence before approving closes the leak. The price is asking about 1 in 4
+  claimants and 1.1 points more adjuster work, from honest claimants who don't answer.
+- **Asking about escalated gaps alone saves adjuster work.** It takes 4 points off the
+  adjuster rate at no cost in errors. Blurry-photo claims reaching an adjuster fall from
+  81% to 22%.
+- **Asking about flags is how not to do it.** The naive policy halves adjuster work and
+  approves 74% of the fraud.
+- **The rates are mine, not measured.** I designed both the gaps and the fraudsters. The
+  shares (how often VINs are missing, how often claimants answer, how fraudsters behave)
+  set the ask rate and the trade-off. The same ordering held on two more worlds. At
+  moderate noise (seed 808), fraud auto-approved went from 63 to 4. With no noise (seed
+  909), it went from 54 to 0. Neither run varied the claimant behaviour.
 
 ## Job queue
 
@@ -850,6 +1217,10 @@ server, which self-hosts with ClickHouse, Redis and object storage.
 - [x] Weeks 11–12: Redis job queue (arq worker, retries continue from the checkpoint)
 - [x] Weeks 11–12: Locust load test (inline ~270 claims/s per process, Postgres state ~135/s; found and fixed three queue bugs)
 - [x] Weeks 11–12: HF Space demo, live at https://huggingface.co/spaces/guptashashank/claimsight (static: replay answers precomputed by the real API; Docker Spaces need PRO)
+- [x] Calibrated escalation: Learn-then-Test cutoff with an auto-decision error guarantee (hand-set 0.6 breaks 5% under moderate noise; calibrated holds at every level); learned confidence cuts heavy-noise escalations 75% → 43% at the same 5% guarantee
+- [x] Review queue page with blind audit sampling; adjuster feedback recalibrates the cutoff (drift caught at a 2% audit rate, recertified at 10%)
+- [x] Fraud-ring graph: rarity-weighted claim–entity links (batch recall 0.95 vs 0.24 per-claim, 25/25 rings, no false flags on households or accident counterparts), `fraud_ring` check and investigator sweep
+- [x] Claimant follow-up agent: asks for missing evidence instead of escalating (blurry-photo escalations 81% → 22%), and before any approval missing a VIN or EXIF (fraud auto-approved 61 → 1 of 308 in simulation); never asks about a flag
 - [ ] Weeks 11–12, rest: paid deploy (Dockerfile and fly.toml ready; every option costs money)
 
 ## Layout

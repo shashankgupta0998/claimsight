@@ -1,0 +1,157 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Your claim: a few more details</title>
+<style>
+:root {
+  --bg: #f7f7f5; --panel: #ffffff; --ink: #1d1d1b; --muted: #6b6b66; --line: #e3e2dd;
+  --accent: #2f5bd3; --accent-ink: #ffffff; --ok: #1f7a4d; --ok-bg: #e4f3eb; --err: #b3261e;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #161615; --panel: #1f1f1d; --ink: #ecebe6; --muted: #a09f99; --line: #33332f;
+    --accent: #7c9cf5; --accent-ink: #111111; --ok: #6fd3a0; --ok-bg: #183324; --err: #f2a49d;
+  }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--ink);
+  font: 16px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; }
+main { max-width: 560px; margin: 0 auto; padding: 24px 16px 48px; }
+h1 { font-size: 22px; margin: 0 0 4px; }
+.sub { color: var(--muted); margin: 0 0 20px; font-size: 14px; }
+.q { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 16px; margin-bottom: 12px; }
+.q p { margin: 0 0 10px; }
+label { display: block; font-size: 13px; color: var(--muted); margin: 8px 0 4px; }
+input[type=text], textarea { width: 100%; font: inherit; padding: 10px; border: 1px solid var(--line);
+  border-radius: 8px; background: transparent; color: inherit; }
+textarea { min-height: 90px; resize: vertical; }
+input[type=file] { font: inherit; font-size: 14px; max-width: 100%; }
+button { font: inherit; font-weight: 600; width: 100%; padding: 12px; border: 0; border-radius: 10px;
+  background: var(--accent); color: var(--accent-ink); cursor: pointer; margin-top: 8px; }
+button:disabled { opacity: .6; cursor: wait; }
+.done { background: var(--ok-bg); color: var(--ok); border-radius: 12px; padding: 16px; font-weight: 600; }
+.err { color: var(--err); font-size: 14px; min-height: 1.5em; margin-top: 8px; }
+.files { font-size: 13px; color: var(--muted); margin-top: 4px; }
+</style>
+</head>
+<body>
+<main>
+  <h1>A few more details</h1>
+  <p class="sub" id="sub">Loading your claim…</p>
+  <form id="form" hidden></form>
+  <div id="done" class="done" hidden role="status"></div>
+  <p class="err" id="err" role="alert"></p>
+</main>
+<script>
+const claimId = decodeURIComponent(location.pathname.split("/").pop());
+const token = new URLSearchParams(location.search).get("token") || "";
+const api = (p) => `/claims/${encodeURIComponent(claimId)}/followup${p}${p.includes("?") ? "&" : "?"}token=${encodeURIComponent(token)}`;
+const $ = (id) => document.getElementById(id);
+let round = 1;
+
+function el(tag, attrs = {}, text) {
+  const e = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs)) e.setAttribute(k, v);
+  if (text != null) e.textContent = text;
+  return e;
+}
+
+function show(view) {
+  $("sub").textContent = `Claim ${view.claim_id}`;
+  if (view.status !== "awaiting_claimant") {
+    $("form").hidden = true;
+    $("done").hidden = false;
+    $("done").textContent = view.message;
+    return;
+  }
+  round = view.round;
+  const form = $("form");
+  form.replaceChildren();
+  view.questions.forEach((q, i) => {
+    const box = el("div", { class: "q" });
+    box.append(el("p", {}, q.ask));
+    const id = `q${i}`;
+    if (q.expects === "vin") {
+      box.append(el("label", { for: id }, "VIN (17 characters)"));
+      box.append(el("input", { type: "text", id, name: "vin", maxlength: "17", autocomplete: "off",
+        autocapitalize: "characters", spellcheck: "false" }));
+    } else if (q.expects === "text") {
+      box.append(el("label", { for: id }, "Your answer"));
+      box.append(el("textarea", { id, name: "text", maxlength: "2000" }));
+    } else {
+      const ids = q.photo_ids.length ? q.photo_ids : null;
+      if (ids) {
+        ids.forEach((pid, j) => {
+          box.append(el("label", { for: `${id}-${j}` }, `Photo ${pid}`));
+          box.append(el("input", { type: "file", id: `${id}-${j}`, accept: "image/*",
+            "data-photo-id": pid }));
+        });
+      } else {
+        box.append(el("label", { for: id }, "Photos"));
+        box.append(el("input", { type: "file", id, accept: "image/*", multiple: "",
+          "data-photo-prefix": `f${round}-` }));
+      }
+    }
+    form.append(box);
+  });
+  form.append(el("button", { type: "submit", id: "send" }, "Send"));
+  form.hidden = false;
+}
+
+async function load() {
+  const r = await fetch(api(""));
+  if (!r.ok) {
+    $("sub").textContent = "";
+    $("err").textContent = r.status === 403 ? "This link isn't valid. Please use the link we sent you."
+      : "We couldn't load your claim. Please try again later.";
+    return;
+  }
+  show(await r.json());
+}
+
+async function upload(file, photoId) {
+  const r = await fetch(api(`/photos?photo_id=${encodeURIComponent(photoId)}`), {
+    method: "POST", headers: { "content-type": file.type || "application/octet-stream" }, body: file,
+  });
+  if (!r.ok) throw new Error((await r.json().catch(() => ({}))).detail || `Upload failed (${r.status})`);
+  return photoId;
+}
+
+$("form").addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+  $("err").textContent = "";
+  const send = $("send");
+  send.disabled = true;
+  send.textContent = "Sending…";
+  try {
+    const body = { photo_ids: [] };
+    const vin = $("form").querySelector("[name=vin]");
+    if (vin && vin.value.trim()) body.vin = vin.value.trim();
+    const text = $("form").querySelector("[name=text]");
+    if (text && text.value.trim()) body.text = text.value.trim();
+    for (const input of $("form").querySelectorAll("input[type=file]")) {
+      const files = [...input.files];
+      for (const [k, f] of files.entries()) {
+        const pid = input.dataset.photoId || `${input.dataset.photoPrefix}${k + 1}`;
+        body.photo_ids.push(await upload(f, pid));
+      }
+    }
+    if (!body.vin && !body.text && !body.photo_ids.length) throw new Error("Please answer at least one question.");
+    const r = await fetch(api(""), { method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify(body) });
+    if (!r.ok) throw new Error((await r.json().catch(() => ({}))).detail || `Sending failed (${r.status})`);
+    show(await r.json());
+  } catch (e) {
+    $("err").textContent = typeof e.message === "string" ? e.message : "Something went wrong.";
+  } finally {
+    send.disabled = false;
+    send.textContent = "Send";
+  }
+});
+
+load();
+</script>
+</body>
+</html>

@@ -94,7 +94,13 @@ def build_service(s: Settings):
         )
     deps = build_deps(s)
     graph = build_graph(deps, checkpointer=make_checkpointer(s), hitl=True)
-    return ClaimService(graph, s.mode)
+    from claimsight.calibration import escalation_cutoff
+    from claimsight.review import make_review_store
+
+    # The worker files escalated claims into the same review queue the API reads.
+    return ClaimService(
+        graph, s.mode, make_review_store(s), escalation_cutoff(s)[0], s.escalation_score
+    )
 
 
 async def startup(ctx: dict) -> None:

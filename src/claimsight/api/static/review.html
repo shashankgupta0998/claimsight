@@ -1,0 +1,316 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ClaimSight review queue</title>
+<style>
+:root {
+  --bg: #f7f7f5; --panel: #ffffff; --ink: #1d1d1b; --muted: #6b6b66; --line: #e3e2dd;
+  --accent: #2f5bd3; --accent-ink: #ffffff;
+  --approve: #1f7a4d; --approve-bg: #e4f3eb; --deny: #b3261e; --deny-bg: #fbe7e5;
+  --escalate: #8a5a00; --escalate-bg: #fbf0d9; --flag: #b3261e; --pass: #1f7a4d; --unknown: #6b6b66;
+  --audit: #5b3fb3; --audit-bg: #ece7fa;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #161615; --panel: #1f1f1d; --ink: #ecebe6; --muted: #a09f99; --line: #33332f;
+    --accent: #7c9cf5; --accent-ink: #111111;
+    --approve: #6fd3a0; --approve-bg: #183324; --deny: #f2a49d; --deny-bg: #3a1c1a;
+    --escalate: #f0c46b; --escalate-bg: #3a2e14; --flag: #f2a49d; --pass: #6fd3a0; --unknown: #a09f99;
+    --audit: #b9a6f5; --audit-bg: #2a2340;
+  }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--ink);
+  font: 15px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; }
+header { padding: 20px 16px 4px; max-width: 1320px; margin: 0 auto; display: flex; gap: 16px;
+  align-items: baseline; flex-wrap: wrap; }
+h1 { font-size: 22px; margin: 0; }
+h2 { font-size: 13px; margin: 0 0 10px; text-transform: uppercase; letter-spacing: .05em; color: var(--muted); }
+h3 { font-size: 14px; margin: 16px 0 6px; }
+a { color: var(--accent); }
+.stats { max-width: 1320px; margin: 8px auto 0; padding: 0 16px; display: flex; gap: 8px; flex-wrap: wrap; }
+.stat { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 8px 12px; min-width: 120px; }
+.stat b { display: block; font-size: 20px; font-variant-numeric: tabular-nums; }
+.stat span { color: var(--muted); font-size: 12px; }
+.stat.warn { border-color: var(--deny); } .stat.ok { border-color: var(--approve); }
+main { max-width: 1320px; margin: 0 auto; padding: 16px; display: grid; gap: 16px;
+  grid-template-columns: 300px minmax(0, 1.4fr) minmax(0, 1fr); align-items: start; }
+@media (max-width: 1050px) { main { grid-template-columns: 1fr; } }
+.panel { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 16px; min-width: 0; }
+.filters { display: flex; gap: 6px; margin-bottom: 10px; }
+.filters button { font: inherit; font-size: 13px; border: 1px solid var(--line); background: transparent; color: inherit;
+  border-radius: 999px; padding: 2px 10px; cursor: pointer; }
+.filters button[aria-pressed="true"] { border-color: var(--accent); color: var(--accent); }
+.queue { display: flex; flex-direction: column; gap: 6px; max-height: 72vh; overflow: auto; }
+.item { text-align: left; border: 1px solid var(--line); background: transparent; color: inherit;
+  border-radius: 8px; padding: 8px 10px; cursor: pointer; font: inherit; }
+.item:hover { border-color: var(--muted); }
+.item[aria-pressed="true"] { border-color: var(--accent); box-shadow: inset 3px 0 0 var(--accent); }
+.item .id { font: 600 12px ui-monospace, Menlo, monospace; }
+.item .t { display: block; font-size: 13px; color: var(--muted); }
+.tag { display: inline-block; padding: 0 8px; border-radius: 999px; font-size: 12px; font-weight: 600; }
+.tag.audit { color: var(--audit); background: var(--audit-bg); }
+.tag.flag { color: var(--flag); background: var(--deny-bg); }
+.badge { display: inline-block; padding: 2px 10px; border-radius: 999px; font-weight: 600; font-size: 14px; }
+.approve { color: var(--approve); background: var(--approve-bg); }
+.deny { color: var(--deny); background: var(--deny-bg); }
+.escalate { color: var(--escalate); background: var(--escalate-bg); }
+dl { display: grid; grid-template-columns: max-content 1fr; gap: 4px 12px; margin: 0; }
+dt { color: var(--muted); } dd { margin: 0; }
+table { width: 100%; border-collapse: collapse; font-size: 13px; }
+th, td { text-align: left; padding: 4px 6px; border-bottom: 1px solid var(--line); vertical-align: top; }
+th { color: var(--muted); font-weight: 500; }
+.s-flag { color: var(--flag); font-weight: 600; } .s-pass { color: var(--pass); } .s-unknown { color: var(--unknown); }
+.quote { border-left: 3px solid var(--line); padding: 2px 10px; margin: 6px 0; color: var(--muted); font-size: 13px; }
+.statement { border-left: 3px solid var(--accent); padding: 4px 10px; margin: 6px 0; }
+.muted { color: var(--muted); } .small { font-size: 13px; } .error { color: var(--deny); }
+.empty { color: var(--muted); }
+fieldset { border: 1px solid var(--line); border-radius: 8px; margin: 12px 0 0; padding: 8px 12px; }
+legend { font-size: 13px; color: var(--muted); padding: 0 4px; }
+label.opt { display: inline-flex; gap: 6px; align-items: center; margin-right: 14px; cursor: pointer; }
+select, input[type=text], textarea { font: inherit; color: inherit; background: var(--bg);
+  border: 1px solid var(--line); border-radius: 8px; padding: 6px 8px; width: 100%; }
+textarea { min-height: 60px; resize: vertical; }
+button.primary { font: inherit; border-radius: 8px; padding: 8px 16px; cursor: pointer;
+  border: 1px solid var(--accent); background: var(--accent); color: var(--accent-ink); margin-top: 12px; }
+button:disabled { opacity: .5; cursor: not-allowed; }
+.blind { border: 1px dashed var(--audit); border-radius: 8px; padding: 8px 12px; color: var(--audit); background: var(--audit-bg); font-size: 14px; }
+.settings { margin-left: auto; font-size: 13px; display: flex; gap: 8px; align-items: center; }
+.settings input { width: 150px; padding: 3px 6px; }
+.rings { max-width: 1320px; margin: 8px auto 0; padding: 0 16px; }
+.rings details { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 8px 12px; }
+.rings summary { cursor: pointer; font-size: 14px; }
+.ring { border-top: 1px solid var(--line); padding: 6px 0; font-size: 13px; }
+.ring:first-of-type { border-top: 0; }
+.chip { font: 12px ui-monospace, Menlo, monospace; border: 1px solid var(--line); border-radius: 6px;
+  padding: 0 6px; margin: 2px 4px 2px 0; display: inline-block; background: transparent; color: inherit; }
+button.chip { cursor: pointer; border-color: var(--accent); color: var(--accent); }
+.links li { font-size: 13px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Review queue</h1>
+  <span class="muted small">Claims waiting for an adjuster. <a href="/docs">API</a></span>
+  <div class="settings">
+    <label for="reviewer">Reviewer</label><input type="text" id="reviewer" autocomplete="off">
+    <label for="key">API key</label><input type="text" id="key" autocomplete="off" placeholder="if set">
+  </div>
+</header>
+<div class="stats" id="stats" aria-live="polite"></div>
+<div class="rings" id="rings"></div>
+<main>
+  <section class="panel" aria-labelledby="h-queue">
+    <h2 id="h-queue">Waiting</h2>
+    <div class="filters" role="group" aria-label="Filter the queue">
+      <button data-f="all" aria-pressed="true">All</button>
+      <button data-f="escalated" aria-pressed="false">Escalated</button>
+      <button data-f="audit" aria-pressed="false">Audit</button>
+    </div>
+    <div class="queue" id="queue"><p class="empty">Loading…</p></div>
+  </section>
+  <section class="panel" aria-labelledby="h-evidence">
+    <h2 id="h-evidence">Evidence</h2>
+    <div id="evidence"><p class="empty">Pick a claim.</p></div>
+  </section>
+  <section class="panel" aria-labelledby="h-decide">
+    <h2 id="h-decide">Decision</h2>
+    <div id="decide"><p class="empty">Pick a claim.</p></div>
+  </section>
+</main>
+<script>
+const $ = (s) => document.querySelector(s);
+function el(tag, attrs = {}, ...kids) {
+  const n = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs)) {
+    if (k === "class") n.className = v; else if (k.startsWith("on")) n.addEventListener(k.slice(2), v);
+    else if (v === true) n.setAttribute(k, ""); else if (v !== false && v != null) n.setAttribute(k, v);
+  }
+  for (const k of kids.flat()) if (k != null) n.append(k.nodeType ? k : String(k));
+  return n;
+}
+const money = (x) => x == null ? "–" : "$" + Math.round(x).toLocaleString("en-US");
+const pct = (x) => x == null ? "–" : Math.round(x * 100) + "%";
+const badge = (d) => el("span", { class: "badge " + d }, d);
+const ago = (iso) => { const m = Math.max(0, Math.round((Date.now() - Date.parse(iso)) / 60000));
+  return m < 60 ? m + " min" : m < 1440 ? Math.round(m / 60) + " h" : Math.round(m / 1440) + " d"; };
+const REASONS = { missed_damage: "Missed or wrong damage", fraud_signal: "Fraud signal the system missed",
+  coverage: "Coverage reading", estimate: "Estimate off", false_flag: "Flag was a false alarm",
+  documentation: "Needs more documents", other: "Other" };
+
+for (const id of ["reviewer", "key"]) {
+  $("#" + id).value = localStorage.getItem("cs-" + id) || (id === "reviewer" ? "adjuster-1" : "");
+  $("#" + id).addEventListener("change", (e) => { localStorage.setItem("cs-" + id, e.target.value); refresh(); });
+}
+
+async function api(path, body) {
+  const headers = { "content-type": "application/json" };
+  if ($("#key").value) headers["x-api-key"] = $("#key").value;
+  const r = await fetch(path, body ? { method: "POST", headers, body: JSON.stringify(body) } : { headers });
+  const data = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(typeof data.detail === "string" ? data.detail : JSON.stringify(data.detail || r.statusText));
+  return data;
+}
+
+let items = [], filter = "all", current = null;
+
+document.querySelectorAll(".filters button").forEach(b => b.addEventListener("click", () => {
+  filter = b.dataset.f;
+  document.querySelectorAll(".filters button").forEach(x => x.setAttribute("aria-pressed", String(x === b)));
+  renderQueue();
+}));
+
+function stat(value, label, cls = "") { return el("div", { class: "stat " + cls }, el("b", {}, value), el("span", {}, label)); }
+
+function renderStats(s) {
+  const g = s.guarantee === "holding" ? "ok" : s.guarantee.startsWith("broken") ? "warn" : "";
+  $("#stats").replaceChildren(
+    stat(s.pending, "waiting"),
+    stat(s.reviewed, "reviewed"),
+    stat(`${s.audit_reviewed}`, `audit reviews (rate ${pct(s.audit_rate)})`),
+    stat(s.audit_error_rate == null ? "–" : pct(s.audit_error_rate),
+      `audit errors, ${s.audit_errors} of ${s.audit_auto_decided} auto-decided`),
+    stat(s.guarantee.split(":")[0],
+      s.audit_error_upper == null ? `guarantee: α ${pct(s.alpha)} error on auto-decisions`
+        : `audit error ${pct(s.audit_error_lower)}–${pct(s.audit_error_upper)} (90% bounds) vs α ${pct(s.alpha)}`, g),
+    stat(s.overrides, "overrides of the system"));
+}
+
+function renderQueue() {
+  const box = $("#queue"); box.replaceChildren();
+  const shown = items.filter(i => filter === "all" || (filter === "audit") === i.audit);
+  if (!shown.length) { box.append(el("p", { class: "empty" }, items.length ? "Nothing in this filter." : "Queue is empty.")); return; }
+  for (const i of shown) {
+    box.append(el("button", { class: "item", "aria-pressed": String(current?.claim_id === i.claim_id), onclick: () => open(i) },
+      el("span", { class: "id" }, i.claim_id), " ",
+      i.audit ? el("span", { class: "tag audit" }, "audit") : badge(i.proposed_decision || "escalate"), " ",
+      ...(i.flags || []).map(f => el("span", { class: "tag flag" }, f.replace(/_/g, " "))),
+      el("span", { class: "t" }, `${i.loss_type} · ${money(i.estimate_high)} · waiting ${ago(i.waiting_since)}`)));
+  }
+}
+
+function renderRings(r) {
+  const box = $("#rings");
+  if (!r.enabled) { box.replaceChildren(); return; }
+  const queued = new Set(items.map(i => i.claim_id));
+  const chip = (id) => queued.has(id)
+    ? el("button", { class: "chip", onclick: () => open(items.find(i => i.claim_id === id)), title: "Waiting for review: open it" }, id)
+    : el("span", { class: "chip" }, id);
+  box.replaceChildren(el("details", { open: r.rings.length ? true : null },
+    el("summary", {}, el("b", {}, `Suspected rings: ${r.rings.length}`),
+      el("span", { class: "muted" }, ` · sweep over ${r.claims} claims with party details`)),
+    r.rings.length ? r.rings.map((g, n) => el("div", { class: "ring" },
+      el("b", {}, `Ring ${n + 1}`), ` · ${g.members.length} claims, ${g.claimants} claimants, sharing ${g.shared.join(", ").replace(/_/g, " ")} · `,
+      el("span", { class: "muted" }, `${g.flagged.length} flagged`), el("div", {}, g.members.map(chip))))
+      : el("p", { class: "muted small" }, "None found. Claims link once they share a phone, account, plate or photo.")));
+}
+
+async function refresh() {
+  try {
+    const [q, s, r] = await Promise.all([api("/review/queue"), api("/review/stats"), api("/review/rings")]);
+    items = q; renderQueue(); renderStats(s); renderRings(r);
+  } catch (e) { $("#queue").replaceChildren(el("p", { class: "error" }, "Couldn't load the queue: " + e.message)); }
+}
+
+async function open(item) {
+  current = item; renderQueue();
+  $("#evidence").replaceChildren(el("p", { class: "empty" }, "Loading " + item.claim_id + "…"));
+  $("#decide").replaceChildren();
+  try {
+    const st = await api("/claims/" + encodeURIComponent(item.claim_id));
+    if (st.status !== "awaiting_review") { $("#evidence").replaceChildren(el("p", {}, "Already " + st.status + ".")); refresh(); return; }
+    renderEvidence(st.evidence); renderDecide(st);
+  } catch (e) { $("#evidence").replaceChildren(el("p", { class: "error" }, e.message)); }
+}
+
+function renderEvidence(ev) {
+  const c = ev.claim, cov = ev.coverage;
+  const box = $("#evidence"); box.replaceChildren(
+    el("dl", {},
+      el("dt", {}, "Claim"), el("dd", {}, c.claim_id),
+      el("dt", {}, "Policy"), el("dd", {}, c.policy_id),
+      el("dt", {}, "Loss"), el("dd", {}, `${c.loss_type} on ${c.loss_date}`),
+      el("dt", {}, "Where"), el("dd", {}, c.location.label || `${c.location.lat}, ${c.location.lon}`),
+      el("dt", {}, "Vehicle"), el("dd", {}, c.reported_vehicle || "–")),
+    el("h3", {}, "Statement"), el("div", { class: "statement" }, ev.statement || "–"),
+    el("h3", {}, "Photos"),
+    el("table", {}, el("tr", {}, el("th", {}, "photo"), el("th", {}, "taken"), el("th", {}, "detector saw")),
+      c.photos.map(p => el("tr", {}, el("td", {}, p.photo_id), el("td", {}, (p.exif_taken_at || "no EXIF").replace("T", " ")),
+        el("td", {}, (p.recorded_detections || []).map(d => `${d.part} ${d.damage_type} (${pct(d.confidence)})`).join(", ") || "nothing")))),
+    el("h3", {}, "Damage kept (one per part and type)"),
+    ev.damage.length ? el("table", {}, el("tr", {}, el("th", {}, "part"), el("th", {}, "damage"), el("th", {}, "severity"), el("th", {}, "confidence")),
+      ev.damage.map(d => el("tr", {}, el("td", {}, d.part), el("td", {}, d.damage_type), el("td", {}, pct(d.severity)), el("td", {}, pct(d.confidence)))))
+      : el("p", { class: "muted" }, "No damage above the detector's cutoff."),
+    el("p", {}, `Repair estimate ${money(ev.estimate.low)} – ${money(ev.estimate.high)}.`),
+    el("h3", {}, "Coverage"),
+    el("p", {}, cov.applies === true ? `Covered under ${cov.coverage_part}, deductible ${money(cov.deductible)}.`
+      : cov.applies === false ? "Not covered." : "Unclear.", " ", el("span", { class: "muted small" }, cov.rationale)),
+    ...cov.citations.map(x => el("div", { class: "quote" }, el("b", {}, x.clause_id), x.page ? ` (p. ${x.page}) ` : " ", x.snippet)),
+    el("h3", {}, "Checks"),
+    el("table", {}, el("tr", {}, el("th", {}, "check"), el("th", {}, "result"), el("th", {}, "detail")),
+      ev.signals.map(s => el("tr", {}, el("td", {}, s.check), el("td", { class: "s-" + s.status }, s.status), el("td", {}, s.detail)))));
+  const ring = ev.signals.find(s => s.check === "fraud_ring" && (s.evidence?.links || []).length);
+  if (ring) box.append(el("h3", {}, "Linked claims"), el("ul", { class: "links" },
+    ring.evidence.links.map(l => el("li", {}, el("span", { class: "chip" }, l.claim_id),
+      `shares ${l.shared.join(", ").replace(/_/g, " ")} (weight ${l.weight})`))));
+  for (const f of ev.followups || []) {
+    const a = f.answer;
+    const got = a.declined ? "No answer." : [a.vin && `VIN ${a.vin}`, a.text && `"${a.text}"`,
+      a.photos.length && `${a.photos.length} photo(s): ${a.photos.map(p => p.photo_id).join(", ")}`].filter(Boolean).join("; ");
+    box.append(el("h3", {}, `Claimant follow-up, round ${f.round}`),
+      el("ul", { class: "small" }, f.questions.map(q => el("li", {}, el("b", {}, q.gap.replace(/_/g, " ") + ": "), q.ask))),
+      el("p", { class: "small" }, el("b", {}, "Answer: "), got || "nothing usable",
+        f.ignored.length ? el("span", { class: "muted" }, ` (ignored, not asked for: ${f.ignored.join(", ")})`) : ""));
+  }
+}
+
+function renderDecide(st) {
+  const rr = st.review_request || {}, audit = !!rr.audit;
+  const box = $("#decide");
+  const head = audit
+    ? el("div", { class: "blind" }, el("b", {}, "Blind audit. "), "This claim was picked at random to check the system. " +
+        "Its decision and reasons are hidden so they don't sway yours.")
+    : el("div", {}, el("p", {}, "The system escalated it: ", badge(rr.proposed_decision || "escalate"),
+        ` at ${pct(rr.confidence)} confidence.`), el("ul", { class: "small" }, (rr.reasons || []).map(r => el("li", {}, r))));
+  const radio = (name, value, text, checked = false) => el("label", { class: "opt" },
+    el("input", { type: "radio", name, value, checked, onchange: sync }), text);
+  const reason = el("select", { id: "reason", "aria-label": "Why you overrode the system" },
+    el("option", { value: "" }, "Why? (optional)"), Object.entries(REASONS).map(([k, v]) => el("option", { value: k }, v)));
+  const submit = el("button", { class: "primary", id: "submit", disabled: true, onclick: () => send(st.claim_id, audit) }, "Record decision");
+  box.replaceChildren(head,
+    el("fieldset", {}, el("legend", {}, "Your decision"), radio("decision", "approve", "Approve"), radio("decision", "deny", "Deny")),
+    el("fieldset", {}, el("legend", {}, "Should a person have looked at this claim?" + (audit ? " (required)" : "")),
+      radio("needs", "yes", "Yes, it needed a human"), radio("needs", "no", "No, the system could have decided it")),
+    el("fieldset", { id: "why", hidden: true }, el("legend", {}, "Override reason"), reason),
+    el("h3", {}, el("label", { for: "note" }, "Note")), el("textarea", { id: "note", placeholder: "Optional" }),
+    submit, el("p", { class: "muted small", id: "msg" }, ""));
+  function sync() {
+    const d = box.querySelector("input[name=decision]:checked")?.value;
+    const n = box.querySelector("input[name=needs]:checked")?.value;
+    submit.disabled = !d || (audit && !n);
+    $("#why").hidden = audit || !d;
+  }
+}
+
+async function send(claimId, audit) {
+  const box = $("#decide");
+  const d = box.querySelector("input[name=decision]:checked")?.value;
+  const n = box.querySelector("input[name=needs]:checked")?.value;
+  $("#submit").disabled = true;
+  try {
+    await api(`/claims/${encodeURIComponent(claimId)}/review`, {
+      decision: d, reviewer: $("#reviewer").value || "adjuster", note: $("#note").value || null,
+      needs_review: n == null ? null : n === "yes", reason: $("#reason").value || null });
+    const idx = items.findIndex(i => i.claim_id === claimId);
+    await refresh();
+    const next = items.filter(i => filter === "all" || (filter === "audit") === i.audit)[Math.max(0, idx)] || items[0];
+    if (next) open(next); else { current = null; $("#evidence").replaceChildren(el("p", { class: "empty" }, "Queue cleared.")); box.replaceChildren(); }
+  } catch (e) { $("#msg").replaceChildren(el("span", { class: "error" }, "Couldn't record it: " + e.message)); $("#submit").disabled = false; }
+}
+
+refresh();
+</script>
+</body>
+</html>
