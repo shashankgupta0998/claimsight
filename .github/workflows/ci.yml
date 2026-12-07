@@ -98,7 +98,7 @@ jobs:
           docker run -d --name space -p 8001:8000 claimsight:space
           for i in $(seq 1 30); do curl -sf localhost:8001/healthz && break; sleep 1; done
           curl -sf localhost:8001/ | grep -q "ClaimSight demo"
-          test "$(curl -sf localhost:8001/demo/samples | python3 -c 'import json,sys; print(len(json.load(sys.stdin)))')" = 17
+          test "$(curl -sf localhost:8001/demo/samples | python3 -c 'import json,sys; print(len(json.load(sys.stdin)))')" = 20
           claim=$(python3 -c "import json; print(json.dumps(json.loads(open('evals/golden/claims.jsonl').readline())['claim']))")
           curl -sf -X POST localhost:8001/claims -H 'content-type: application/json' -d "$claim" | python3 -c "import json,sys; d=json.load(sys.stdin); assert d['status'] in ('decided', 'awaiting_review'), d"
       - name: Container logs
