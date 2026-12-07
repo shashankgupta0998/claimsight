@@ -1106,15 +1106,25 @@ Hub and a budget. The free place to show the replay demo is a Hugging Face Space
 
 **Live: https://huggingface.co/spaces/guptashashank/claimsight** (free static Space).
 
-The page lists the 17 golden claims and fraud variants, files one, shows the decision with
-its reasons, coverage citations, the LLM review, the checks and the estimate, and, when
-the claim waits for an adjuster, lets the visitor approve or deny it.
+The page lists the 17 golden claims and fraud variants, plus three samples for the newer
+agents. It files one and shows the decision with its reasons, coverage citations, the LLM
+review, the checks and the estimate. When the claim waits for an adjuster, the visitor
+approves or denies it.
+
+The three newer samples:
+
+- **Missing VIN, and blurry photos with a vague statement.** The claimant follow-up agent
+  asks for what's missing. The visitor plays the claimant: send the answer (a canned one,
+  the complete claim) or don't.
+- **A ring claim.** It shares a phone and a payout account with two earlier claims. The
+  demo seeds its own ring graph with 300 unrelated claimants and those two claims.
 
 **Why static.** Hugging Face hosts Docker and Gradio Spaces on its free CPU only with a PRO
 subscription now; static Spaces stay free. Replay mode is deterministic, so a server isn't
 needed to show it: `make space` (`scripts/build_space.py`) runs the real API once per
-sample (17) and, for the 13 that wait for an adjuster, once per choice (26), and saves
-each answer as JSON next to the page. 46 files, 0.15 MB. The page is the same file the API
+sample (20) and once for each path through the choices it offers (the claimant's answer,
+then the adjuster's decision), and saves each answer as JSON next to the page. 59 files,
+0.27 MB. The page is the same file the API
 serves in demo mode (`api/static/demo.html`), switched by a `data-mode="static"` attribute,
 so the two can't drift. What the static page can't do is edit the statement: there's
 nothing to run new wording through, so the field is read-only and says to run `make demo`.

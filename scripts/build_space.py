@@ -6,8 +6,8 @@
 
 Static (the default): Hugging Face hosts static Spaces free; Docker and Gradio Spaces need a
 PRO subscription. Replay mode is deterministic, so this runs the real API once per sample
-claim (and, for claims that wait for an adjuster, once per adjuster choice) and saves each
-answer as JSON next to the demo page in static mode. The page is the same file the API
+claim (and once per choice for claims that wait for the claimant or an adjuster) and saves
+each answer as JSON next to the demo page in static mode. The page is the same file the API
 serves at `/` in demo mode (api/static/demo.html), so the two can't drift; a test checks
 the saved answers against the API.
 
@@ -36,6 +36,7 @@ DEMO_ENV = (
     "ENV CLAIMSIGHT_DEMO=true\n"
 )
 DECISIONS = ("approve", "deny")
+CLAIMANT = ("answer", "decline")  # the visitor plays the claimant (api/demo.py)
 
 
 def tracked_files() -> list[str]:
@@ -91,23 +92,38 @@ def demo_client():
 
 
 def answers() -> dict[str, dict | list]:
-    """Every answer the static page needs, from the real API: name -> JSON body."""
+    """Every answer the static page needs, from the real API: name -> JSON body.
+
+    `<id>` is the filed claim. A claim that waits for the claimant gets `<id>.answer` and
+    `<id>.decline`; one that waits for an adjuster gets `.approve` and `.deny` after
+    whatever led there (`<id>.decline.approve`, ...). Each path is replayed on a fresh API,
+    so every choice starts from the same point.
+    """
     samples = demo_client().get("/demo/samples").json()
     saved: dict[str, dict | list] = {"samples": samples}
-    for s in samples:
+
+    def replay(sample: dict, steps: tuple[str, ...]) -> dict:
         client = demo_client()
-        filed = client.post("/claims", json=s["claim"])
-        filed.raise_for_status()
-        saved[s["id"]] = filed.json()
-        if filed.json()["status"] != "awaiting_review":
-            continue
-        for decision in DECISIONS:
-            client = demo_client()  # each choice from the same starting point
-            client.post("/claims", json=s["claim"]).raise_for_status()
-            body = {"decision": decision, "reviewer": "demo-adjuster", "note": None}
-            reviewed = client.post(f"/claims/{s['id']}/review", json=body)
-            reviewed.raise_for_status()
-            saved[f"{s['id']}.{decision}"] = reviewed.json()
+        resp = client.post("/claims", json=sample["claim"])
+        for step in steps:
+            if step in CLAIMANT:
+                body = {"sample": sample["id"], "choice": step}
+                resp = client.post(f"/demo/claims/{sample['id']}/followup", json=body)
+            else:
+                body = {"decision": step, "reviewer": "demo-adjuster", "note": None}
+                resp = client.post(f"/claims/{sample['id']}/review", json=body)
+        resp.raise_for_status()
+        return resp.json()
+
+    def walk(sample: dict, steps: tuple[str, ...]) -> None:
+        body = replay(sample, steps)
+        saved[".".join((sample["id"], *steps))] = body
+        nxt = {"awaiting_claimant": CLAIMANT, "awaiting_review": DECISIONS}.get(body["status"], ())
+        for step in nxt:
+            walk(sample, (*steps, step))
+
+    for s in samples:
+        walk(s, ())
     return saved
 
 

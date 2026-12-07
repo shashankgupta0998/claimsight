@@ -46,6 +46,16 @@ def create_app(
             "CLAIMSIGHT_QUEUE=redis needs CLAIMSIGHT_CHECKPOINTER=postgres: the API and the "
             "worker are separate processes and must share the graph's state."
         )
+    if s.demo and deps.ring_graph is not None:
+        # A ring graph of its own, seeded so the demo's ring sample has something to link to.
+        from dataclasses import replace
+
+        from claimsight.api.demo import seed_ring_graph
+        from claimsight.fraud_ring import RingGraph
+
+        g = deps.ring_graph
+        deps = replace(deps, ring_graph=RingGraph(g.min_score, g.edge_min, g.min_claimants))
+        seed_ring_graph(deps.ring_graph)
     checkpointer = checkpointer or make_checkpointer(s)
     store = review_store if review_store is not None else make_review_store(s)
     service = ClaimService(
@@ -79,7 +89,7 @@ def create_app(
     if s.demo:
         from claimsight.api.demo import router as demo_router
 
-        app.include_router(demo_router(s.golden_dir))
+        app.include_router(demo_router(s.golden_dir, service))
     from claimsight.api.review import router as review_router
 
     app.include_router(review_router(store, s, guarded, deps.ring_graph))
@@ -141,8 +151,9 @@ def create_app(
         return with_link(graph_state)
 
     def with_link(st: ClaimStatus) -> ClaimStatus:
-        """The claimant's link, for the insurer's systems to send by SMS or email."""
-        if st.status == "awaiting_claimant" and st.followup_request:
+        """The claimant's link, for the insurer's systems to send by SMS or email. Not in the
+        demo, where the visitor plays the claimant (api/demo.py)."""
+        if st.status == "awaiting_claimant" and st.followup_request and not s.demo:
             token = followups.token_for(st.claim_id)
             st.followup_request = st.followup_request | {
                 "token": token,

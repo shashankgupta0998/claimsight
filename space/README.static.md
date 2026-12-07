@@ -16,9 +16,13 @@ checks, a cost estimate, and an adjuster (you) for anything the system isn't sur
 
 This is a static page. ClaimSight runs in **replay mode**: every model output (detector,
 embeddings, reranker, Claude's coverage reviews) was recorded once, so a claim always gets
-the same answer. Each sample's answer, and both adjuster choices for the claims that wait
-for one, were computed by the real API when this page was built and saved in `data/`.
+the same answer. Each sample's answer, and every choice the page offers (the claimant's answer, the
+adjuster's decision), were computed by the real API when this page was built and saved in `data/`.
 Nothing here calls a model or a server.
+
+The last three samples show the newer agents. In two, evidence is missing, so the system
+asks the claimant first; you play the claimant, answer or don't, and see what happens. The
+third shares a phone and a payout account with two earlier claims: a fraud ring.
 
 Editing the statement needs the API: clone the repo and run `make demo`.
 
